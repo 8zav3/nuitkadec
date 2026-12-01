@@ -84,7 +84,10 @@ def main() -> int:
         if args.gdb:
             devirt_args += ["--trigger-gdb", args.gdb]
 
-    run_engine(devirt_args)
+    devirt_rc = run_engine(devirt_args)
+    if devirt_rc != 0:
+        log("ERR", f"Static devirtualization failed with exit code {devirt_rc}.")
+        return devirt_rc
 
     extracted_pyc = copy_tree_pyc(devirt_dir / "bytecode_pyc", pyc_dir)
     repaired = repair_pyc_headers(pyc_dir, py_ver)
@@ -121,7 +124,10 @@ def main() -> int:
         if args.verbose:
             ndx_args.append("-v")
 
-        run_engine(ndx_args)
+        ndx_rc = run_engine(ndx_args)
+        if ndx_rc != 0:
+            log("ERR", f"NDX native source recovery failed with exit code {ndx_rc}.")
+            return ndx_rc
         native_pyc_ok, native_pyc_fail = compile_recovered_sources_to_pyc(source_dir, pyc_dir)
         log("OK", f"Native modules compiled to .pyc: {native_pyc_ok} ok, {native_pyc_fail} failed -> {pyc_dir / 'native_recovered'}")
 
