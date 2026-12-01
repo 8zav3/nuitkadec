@@ -69,7 +69,7 @@ def _decompile_code(code, indent: int = 0) -> list[str]:
     off_to_idx = {ins.offset: idx for idx, ins in enumerate(insns)}
     n_insns = len(insns)
 
-    def _decompile_range(start_idx: int, end_idx: int, cur_indent: int, init_stack: list[str] | None = None) -> list[str]:
+    def _decompile_range_ex(start_idx: int, end_idx: int, cur_indent: int, init_stack: list[str] | None = None) -> tuple[list[str], list[str]]:
         pad = "    " * cur_indent
         lines: list[str] = []
         stack: list[str] = list(init_stack) if init_stack else []
@@ -343,13 +343,48 @@ def _decompile_code(code, indent: int = 0) -> list[str]:
                 val = pop1("None")
                 stack.append(f"(yield {val})")
 
+            elif op in ("JUMP_IF_FALSE_OR_POP", "JUMP_IF_TRUE_OR_POP"):
+                lhs = pop1("True")
+                bool_op = "and" if op == "JUMP_IF_FALSE_OR_POP" else "or"
+                tgt_off = _jump_target_offset(ins)
+                tgt_idx = off_to_idx.get(tgt_off) if tgt_off is not None else None
+                if tgt_idx is not None and i < tgt_idx <= end_idx:
+                    rhs_lines, rhs_stack = _decompile_range_ex(i + 1, tgt_idx, cur_indent, [])
+                    if not rhs_lines and rhs_stack:
+                        stack.append(f"({lhs} {bool_op} {rhs_stack[-1]})")
+                        i = tgt_idx
+                        continue
+                stack.append(lhs)
+
             elif op in (
                 "POP_JUMP_IF_FALSE", "POP_JUMP_FORWARD_IF_FALSE", "POP_JUMP_BACKWARD_IF_FALSE",
                 "POP_JUMP_IF_TRUE", "POP_JUMP_FORWARD_IF_TRUE", "POP_JUMP_BACKWARD_IF_TRUE",
                 "POP_JUMP_IF_NONE", "POP_JUMP_FORWARD_IF_NONE", "POP_JUMP_BACKWARD_IF_NONE",
                 "POP_JUMP_IF_NOT_NONE", "POP_JUMP_FORWARD_IF_NOT_NONE", "POP_JUMP_BACKWARD_IF_NOT_NONE",
-                "JUMP_IF_FALSE_OR_POP", "JUMP_IF_TRUE_OR_POP",
             ):
+                tgt_off = _jump_target_offset(ins)
+                tgt_idx = off_to_idx.get(tgt_off) if tgt_off is not None else None
+
+                # CPython 3.12+ short-circuit `and` / `or`: COPY 1 -> POP_JUMP_IF_FALSE/TRUE -> POP_TOP
+                if (
+                    tgt_idx is not None
+                    and i < tgt_idx <= end_idx
+                    and ("IF_FALSE" in op or "IF_TRUE" in op)
+                    and len(stack) >= 2
+                    and stack[-1] == stack[-2]
+                    and i + 1 < tgt_idx
+                    and insns[i + 1].opname == "POP_TOP"
+                ):
+                    _dup = pop1("True")
+                    lhs = pop1("True")
+                    bool_op = "and" if "IF_FALSE" in op else "or"
+                    rhs_lines, rhs_stack = _decompile_range_ex(i + 2, tgt_idx, cur_indent, [])
+                    if not rhs_lines and rhs_stack:
+                        stack.append(f"({lhs} {bool_op} {rhs_stack[-1]})")
+                        i = tgt_idx
+                        continue
+                    stack.append(lhs)
+
                 cond = pop1("True")
                 if "IF_TRUE" in op:
                     cond_expr = _negate_cond(cond)
@@ -360,15 +395,43 @@ def _decompile_code(code, indent: int = 0) -> list[str]:
                 else:
                     cond_expr = cond
 
-                tgt_off = _jump_target_offset(ins)
-                tgt_idx = off_to_idx.get(tgt_off) if tgt_off is not None else None
                 if tgt_idx is not None and i < tgt_idx <= end_idx:
-                    # Check if there is an unconditional forward jump at the end of the then-branch -> if/else
                     else_idx = tgt_idx
                     prev_j = else_idx - 1
                     while prev_j > i and insns[prev_j].opname in ("CACHE", "NOP"):
                         prev_j -= 1
+
+                    # Check for while loop: backward jump right before tgt_idx jumping to <= i (or i+1 for rotated 3.11+ loops)
+                    if prev_j > i and insns[prev_j].opname in ("JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT", "JUMP_ABSOLUTE"):
+                        back_off = _jump_target_offset(insns[prev_j])
+                        back_idx = off_to_idx.get(back_off) if back_off is not None else None
+                        if back_idx is not None and back_idx <= i:
+                            body_lines, _ = _decompile_range_ex(i + 1, prev_j, cur_indent + 1, stack)
+                            lines.append(f"{pad}while {cond_expr}:")
+                            lines.extend(body_lines if body_lines else [f"{pad}    pass"])
+                            i = else_idx
+                            continue
+                    elif prev_j > i and insns[prev_j].opname in ("POP_JUMP_BACKWARD_IF_TRUE", "POP_JUMP_BACKWARD_IF_FALSE"):
+                        back_off = _jump_target_offset(insns[prev_j])
+                        back_idx = off_to_idx.get(back_off) if back_off is not None else None
+                        if back_idx is not None and back_idx <= i + 2:
+                            # Trim only trailing condition evaluation (never past the last statement/store)
+                            body_end = prev_j
+                            stmt_ops = {"STORE_FAST", "STORE_NAME", "STORE_GLOBAL", "STORE_DEREF", "STORE_ATTR", "STORE_SUBSCR", "POP_TOP", "RETURN_VALUE", "RETURN_CONST", "RAISE_VARARGS"}
+                            last_stmt = i
+                            for idx_b in range(i + 1, prev_j):
+                                if insns[idx_b].opname in stmt_ops:
+                                    last_stmt = idx_b
+                            if last_stmt > i:
+                                body_end = last_stmt + 1
+                            body_lines, _ = _decompile_range_ex(i + 1, body_end, cur_indent + 1, stack)
+                            lines.append(f"{pad}while {cond_expr}:")
+                            lines.extend(body_lines if body_lines else [f"{pad}    pass"])
+                            i = else_idx
+                            continue
+
                     has_else = False
+                    or_and_op = None
                     join_idx = else_idx
                     if prev_j > i and insns[prev_j].opname in ("JUMP_FORWARD", "JUMP_ABSOLUTE"):
                         j_off = _jump_target_offset(insns[prev_j])
@@ -376,12 +439,36 @@ def _decompile_code(code, indent: int = 0) -> list[str]:
                         if j_idx is not None and else_idx < j_idx <= end_idx:
                             has_else = True
                             join_idx = j_idx
-                    then_end = prev_j if has_else else else_idx
-                    lines.append(f"{pad}if {cond_expr}:")
-                    lines.extend(_decompile_range(i + 1, then_end, cur_indent + 1, stack))
+                    elif prev_j > i and insns[prev_j].opname in ("JUMP_IF_TRUE_OR_POP", "JUMP_IF_FALSE_OR_POP"):
+                        j_off = _jump_target_offset(insns[prev_j])
+                        j_idx = off_to_idx.get(j_off) if j_off is not None else None
+                        if j_idx is not None and else_idx < j_idx <= end_idx:
+                            or_and_op = "or" if insns[prev_j].opname == "JUMP_IF_TRUE_OR_POP" else "and"
+                            join_idx = j_idx
+                    then_end = prev_j if (has_else or or_and_op) else else_idx
+
+                    then_lines, then_stack = _decompile_range_ex(i + 1, then_end, cur_indent + 1, stack)
+                    if or_and_op:
+                        rhs_lines, rhs_stack = _decompile_range_ex(else_idx, join_idx, cur_indent + 1, stack)
+                        if not then_lines and not rhs_lines and len(then_stack) == len(stack) + 1 and len(rhs_stack) == len(stack) + 1:
+                            inner_op = "and" if or_and_op == "or" else "or"
+                            stack.append(f"(({cond_expr} {inner_op} {then_stack[-1]}) {or_and_op} {rhs_stack[-1]})")
+                            i = join_idx
+                            continue
                     if has_else:
+                        else_lines, else_stack = _decompile_range_ex(else_idx, join_idx, cur_indent + 1, stack)
+                        # Expression-level ternary: `then_expr if cond else else_expr`
+                        if not then_lines and not else_lines and len(then_stack) == len(stack) + 1 and len(else_stack) == len(stack) + 1:
+                            stack.append(f"({then_stack[-1]} if {cond_expr} else {else_stack[-1]})")
+                            i = join_idx
+                            continue
+                        lines.append(f"{pad}if {cond_expr}:")
+                        lines.extend(then_lines if then_lines else [f"{pad}    pass"])
                         lines.append(f"{pad}else:")
-                        lines.extend(_decompile_range(else_idx, join_idx, cur_indent + 1, stack))
+                        lines.extend(else_lines if else_lines else [f"{pad}    pass"])
+                    else:
+                        lines.append(f"{pad}if {cond_expr}:")
+                        lines.extend(then_lines if then_lines else [f"{pad}    pass"])
                     i = join_idx
                     continue
                 else:
@@ -401,12 +488,11 @@ def _decompile_code(code, indent: int = 0) -> list[str]:
                     body_end = tgt_idx - 1
                     while body_end > body_start and insns[body_end].opname in ("CACHE", "NOP", "END_FOR"):
                         body_end -= 1
-                    if body_end > body_start and insns[body_end].opname in ("JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT", "JUMP_ABSOLUTE"):
-                        pass
-                    else:
+                    if not (body_end > body_start and insns[body_end].opname in ("JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT", "JUMP_ABSOLUTE")):
                         body_end = tgt_idx
+                    body_lines, _ = _decompile_range_ex(body_start, body_end, cur_indent + 1, [])
                     lines.append(f"{pad}for {var_name} in {it}:")
-                    lines.extend(_decompile_range(body_start, body_end, cur_indent + 1, []))
+                    lines.extend(body_lines if body_lines else [f"{pad}    pass"])
                     if stack:
                         stack.pop()
                     i = tgt_idx
@@ -426,11 +512,12 @@ def _decompile_code(code, indent: int = 0) -> list[str]:
 
             i += 1
 
-        if not lines:
-            lines.append(f"{pad}pass")
-        return lines
+        return lines, stack
 
-    return _decompile_range(0, n_insns, indent)
+    top_lines, _ = _decompile_range_ex(0, n_insns, indent)
+    if not top_lines:
+        return ["    " * indent + "pass"]
+    return top_lines
 
 
 def decompile_pyc_file(pyc_path: Path, out_py_path: Path) -> bool:

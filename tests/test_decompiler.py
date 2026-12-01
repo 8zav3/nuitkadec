@@ -80,6 +80,55 @@ def sum_pos(nums):
             exec(compile(decompiled, "<dec>", "exec"), ns_dec)
             self.assertEqual(ns_dec["sum_pos"]([-3, 2, -1, 5, 0]), ns_orig["sum_pos"]([-3, 2, -1, 5, 0]))
 
+    def test_pyc_decompiler_preserves_ternary_and_or(self) -> None:
+        src = """
+def pick(x):
+    return 10 if x else 20
+
+def both(x, y):
+    return x and y
+
+def either(x, y):
+    return x or y
+
+def combo(a, b, c):
+    return (a and b) or c
+
+def count_up(n):
+    i = 0
+    total = 0
+    while i < n:
+        total = total + i
+        i = i + 1
+    return total
+"""
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            pyc_path = tmp_path / "exprs.pyc"
+            py_out = tmp_path / "exprs_dec.py"
+            _write_pyc(src, pyc_path)
+
+            self.assertTrue(decompile_pyc_file(pyc_path, py_out))
+            decompiled = py_out.read_text(encoding="utf-8")
+
+            ns_orig: dict = {}
+            ns_dec: dict = {}
+            exec(compile(src, "<orig>", "exec"), ns_orig)
+            exec(compile(decompiled, "<dec>", "exec"), ns_dec)
+
+            for x in (True, False, 0, 1, "", "hi"):
+                self.assertEqual(ns_dec["pick"](x), ns_orig["pick"](x))
+            for x in (0, 1, "", "a"):
+                for y in (0, 2, "", "b"):
+                    self.assertEqual(ns_dec["both"](x, y), ns_orig["both"](x, y))
+                    self.assertEqual(ns_dec["either"](x, y), ns_orig["either"](x, y))
+            for a in (0, 1):
+                for b in (0, 2):
+                    for c in (0, 3):
+                        self.assertEqual(ns_dec["combo"](a, b, c), ns_orig["combo"](a, b, c))
+            for n in (0, 1, 5):
+                self.assertEqual(ns_dec["count_up"](n), ns_orig["count_up"](n))
+
     def test_cli_returns_nonzero_when_native_recovery_fails(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp_path = Path(td)
